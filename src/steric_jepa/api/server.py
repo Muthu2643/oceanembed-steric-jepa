@@ -16,6 +16,7 @@ from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 
 from steric_jepa.config import ModelConfig, ProjectConfig
+from steric_jepa.data.real_nio import load_prepared_splits_npz
 from steric_jepa.models.steric_latent import build_fourier_topo_features
 from steric_jepa.physics.ocean_metrics import (
     compute_gaussian_crps,
@@ -88,16 +89,22 @@ def _try_download_hf_checkpoint(target_path: Path) -> Optional[Path]:
     return _try_download_hf_file(repo_id, filename, target_path)
 
 
+def _try_download_hf_serving_splits(target_path: Path) -> Optional[Path]:
+    """Fetch compact serving splits matching the active Hugging Face checkpoint."""
+    repo_id = os.environ.get("STERIC_JEPA_HF_REPO", "muth45u/oceanembed-steric-jepa").strip()
+    return _try_download_hf_file(repo_id, "serving_splits.npz", target_path)
+
+
 def _try_load_hf_metrics() -> Optional[Dict[str, Any]]:
     """Fetch benchmark_metrics.json published alongside the Hugging Face checkpoint."""
     repo_id = os.environ.get("STERIC_JEPA_HF_REPO", "muth45u/oceanembed-steric-jepa").strip()
     metrics_cache = Path(tempfile.gettempdir()) / "steric_jepa" / "benchmark_metrics.json"
-    if not metrics_cache.exists():
-        fetched = _try_download_hf_file(repo_id, "benchmark_metrics.json", metrics_cache)
-        if not fetched:
-            return None
+    fetched = _try_download_hf_file(repo_id, "benchmark_metrics.json", metrics_cache)
+    target = fetched if fetched else metrics_cache
+    if not target.exists():
+        return None
     try:
-        return json.loads(metrics_cache.read_text(encoding="utf-8"))
+        return json.loads(target.read_text(encoding="utf-8"))
     except Exception:
         return None
 
@@ -111,14 +118,24 @@ def _get_runtime_state() -> Dict[str, Any]:
         model=ModelConfig(hidden_dim=32, num_basis_modes=8),
         training=type(cfg.training)(epochs_stage1=2, epochs_stage2=1, batch_size=1),
     )
-    splits = prepare_chronological_splits(num_days=28, cfg=fast_cfg)
+    disable_cache = os.environ.get("STERIC_JEPA_NO_CACHE", "0") == "1"
+    splits = None
+    if not disable_cache:
+        tmp_hf_splits = Path(tempfile.gettempdir()) / "steric_jepa" / "serving_splits.npz"
+        hf_splits = _try_download_hf_serving_splits(tmp_hf_splits)
+        if hf_splits and hf_splits.exists():
+            try:
+                splits = load_prepared_splits_npz(hf_splits)
+            except Exception:
+                splits = None
+    if splits is None:
+        splits = prepare_chronological_splits(num_days=28, cfg=fast_cfg)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     project_root = Path(__file__).resolve().parents[3]
     default_demo_ckpt = project_root / "checkpoints" / "demo_steric_jepa_v2.pt"
     tmp_hf_ckpt = Path(tempfile.gettempdir()) / "steric_jepa" / "demo_steric_jepa_v2.pt"
     ckpt_env = os.environ.get("STERIC_JEPA_CHECKPOINT", "")
-    disable_cache = os.environ.get("STERIC_JEPA_NO_CACHE", "0") == "1"
 
     model = None
     calibrator = None
@@ -311,6 +328,16 @@ def _compute_benchmark_summary() -> Dict[str, Any]:
         })
 
     state = _get_runtime_state()
+    kaggle_metrics = state.get("kaggle_metrics")
+    if isinstance(kaggle_metrics, dict) and kaggle_metrics.get("models") and kaggle_metrics.get("depth_bands"):
+        return {
+            "n_test_casts": int(kaggle_metrics.get("n_test_casts", len(all_casts))),
+            "n_obs_points": int(kaggle_metrics.get("n_obs_points", kaggle_metrics.get("n", len(obs_t)))),
+            "models": kaggle_metrics["models"],
+            "depth_bands": kaggle_metrics["depth_bands"],
+            "kaggle_t4_metrics": kaggle_metrics,
+        }
+
     return {
         "n_test_casts": len(all_casts),
         "n_obs_points": int(len(obs_t)),
@@ -330,18 +357,20 @@ def _compute_benchmark_summary() -> Dict[str, Any]:
             },
         ],
         "depth_bands": depth_profile,
-        "kaggle_t4_metrics": state.get("kaggle_metrics"),
+        "kaggle_t4_metrics": kaggle_metrics,
     }
 
 
 @app.get("/health")
 def health() -> Dict[str, Any]:
     state = _get_runtime_state()
+    splits = state["splits"]
     return {
         "status": "ok",
         "model": "STERIC-JEPA",
         "domain": "5N-30N, 45E-105E",
         "mode": state["mode"],
+        "data_source": getattr(splits, "data_source", "synthetic_nio"),
         "kaggle_t4_metrics": state.get("kaggle_metrics"),
     }
 
@@ -359,6 +388,8 @@ def metadata() -> Dict[str, Any]:
         "train_days": splits.train_days.tolist(),
         "val_days": splits.val_days.tolist(),
         "test_days": splits.test_days.tolist(),
+        "dates_iso": getattr(splits, "dates_iso", None),
+        "data_source": getattr(splits, "data_source", "synthetic_nio"),
         "subbasin_map": splits.subbasin_map.tolist(),
         "ocean_mask": splits.ocean_mask.astype(int).tolist(),
     }
@@ -545,5 +576,124 @@ def get_vertical_profile(
             "thermo": round(float(cube["thermo_norm"][iy, ix]), 3),
             "halo": round(float(cube["halo_norm"][iy, ix]), 3),
             "ekman": round(float(cube["ekman_norm"][iy, ix]), 3),
+        },
+    }
+
+
+@app.get("/simulate")
+def simulate_counterfactual(
+    day_idx: int = Query(..., ge=0),
+    lat: float = Query(..., ge=5.0, le=30.0),
+    lon: float = Query(..., ge=45.0, le=105.0),
+    delta_sst: float = Query(0.0, ge=-4.0, le=4.0),
+    delta_sss: float = Query(0.0, ge=-4.0, le=4.0),
+    delta_wind: float = Query(0.0, ge=-15.0, le=25.0),
+) -> Dict[str, Any]:
+    """Causal counterfactual: perturb SST/SSS/Wind over recent days and inspect 0-1000m steric response."""
+    state = _get_runtime_state()
+    cfg: ProjectConfig = state["cfg"]
+    splits = state["splits"]
+    model = state["model"]
+    dev = state["device"]
+
+    if day_idx < 0 or day_idx >= splits.x_norm.shape[0]:
+        raise HTTPException(status_code=404, detail=f"day_idx {day_idx} out of range")
+
+    iy = int(np.argmin(np.abs(cfg.domain.lats - lat)))
+    ix = int(np.argmin(np.abs(cfg.domain.lons - lon)))
+    if not splits.ocean_mask[iy, ix]:
+        raise HTTPException(status_code=400, detail="Selected coordinate is on land mask")
+
+    cube = _reconstruct_day_cube(day_idx)
+    depths = cfg.domain.depths_array
+    dense_depths = np.linspace(0.0, 1000.0, 50, dtype=np.float32)
+
+    lat2d, lon2d = np.meshgrid(cfg.domain.lats, cfg.domain.lons, indexing="ij")
+    dist2 = (lat2d - cfg.domain.lats[iy]) ** 2 + (lon2d - cfg.domain.lons[ix]) ** 2
+    plume = np.exp(-dist2 / (2.0 * (2.0 ** 2))) * splits.ocean_mask.astype(np.float32)
+    plume_t = torch.from_numpy(plume).to(dev)
+
+    c_std = getattr(splits, "channel_std", None)
+    sst_sd = max(float(c_std[0]), 0.25) if c_std is not None and len(c_std) > 0 else 1.5
+    sss_sd = max(float(c_std[1]), 0.20) if c_std is not None and len(c_std) > 1 else 1.0
+    wind_sd = max(float(c_std[5]), 0.5) if c_std is not None and len(c_std) > 5 else 3.5
+
+    x_seq = build_window_batch(splits.x_norm, np.array([day_idx]), cfg.domain.temporal_window_days).to(dev)
+    t_win = x_seq.shape[1]
+    lag_weights = torch.tensor(
+        [float(np.exp(-(t_win - 1 - ti) / 3.0)) for ti in range(t_win)],
+        dtype=torch.float32,
+        device=dev,
+    ).view(1, t_win, 1, 1)
+    spatial_mask = lag_weights * plume_t.view(1, 1, *cfg.domain.grid_shape)
+
+    # Channel mapping from harmonize.py: 0=sst, 1=sss, 5=u_wind, 6=v_wind, 9=ekman_w, 10=grad_sss, 11=wind_power
+    if delta_sst != 0.0:
+        x_seq[:, :, 0] = x_seq[:, :, 0] + (delta_sst / sst_sd) * spatial_mask
+    if delta_sss != 0.0:
+        x_seq[:, :, 1] = x_seq[:, :, 1] + (delta_sss / sss_sd) * spatial_mask
+        x_seq[:, :, 10] = x_seq[:, :, 10] + (abs(delta_sss) * 0.45) * spatial_mask
+    if delta_wind != 0.0:
+        x_seq[:, :, 5] = x_seq[:, :, 5] + (delta_wind / (wind_sd * 1.414)) * spatial_mask
+        x_seq[:, :, 6] = x_seq[:, :, 6] + (delta_wind / (wind_sd * 1.414)) * spatial_mask
+        x_seq[:, :, 9] = x_seq[:, :, 9] + (delta_wind * 0.08) * spatial_mask
+        x_seq[:, :, 11] = x_seq[:, :, 11] + (delta_wind * 0.12) * spatial_mask
+
+    lats_t = torch.from_numpy(cfg.domain.lats).to(dev)
+    lons_t = torch.from_numpy(cfg.domain.lons).to(dev)
+    depths_t = torch.from_numpy(depths).to(dev)
+    ocean_t = torch.from_numpy(splits.ocean_mask.astype(np.float32)).to(dev).view(1, 1, *cfg.domain.grid_shape)
+    doy_t = torch.tensor([float(day_idx % 365)], dtype=torch.float32, device=dev)
+    topo_t = build_fourier_topo_features(lats_t, lons_t, doy_t, ocean_t)
+    sst_t = torch.from_numpy(splits.sst_raw[[day_idx]]).to(dev) + float(delta_sst) * plume_t.unsqueeze(0)
+    clim_t = torch.from_numpy(np.nan_to_num(splits.clim_grid, nan=0.0)).to(dev).unsqueeze(0)
+    clim_col = splits.clim_grid[:, iy, ix]
+
+    with torch.no_grad():
+        out_p = model(x_seq, topo_t, ocean_t, sst_t, clim_t, depths_t)
+        z_pt_p = out_p["z_full"][0, :, iy, ix].unsqueeze(0)
+        z_topo_p = out_p["z_topo"][0, :, iy, ix].unsqueeze(0)
+        sst_pt_p = sst_t[:, iy, ix]
+        clim_dense = np.interp(dense_depths, depths, clim_col).astype(np.float32)
+        clim_dense_t = torch.from_numpy(clim_dense).unsqueeze(0).to(dev)
+        clim_surf_t = torch.tensor([float(clim_col[0])], dtype=torch.float32, device=dev)
+        z_dense_t = torch.from_numpy(dense_depths).unsqueeze(0).to(dev)
+
+        t_s1_d, _ = model.decoder.decode_points(z_pt_p, z_topo_p, sst_pt_p, clim_dense_t, clim_surf_t, z_dense_t)
+        delta_d = model.argo_adapter.predict_point_residual(z_pt_p, z_dense_t)
+        pert_dense = (t_s1_d + delta_d)[0].cpu().numpy()
+
+    pert_15 = out_p["temp_final"][0, :, iy, ix].cpu().numpy()
+    base_15 = cube["temp"][:, iy, ix]
+
+    tchp_base = float(cube["tchp"][iy, ix])
+    tchp_pert = float(compute_tchp_kj_cm2(pert_15[:, None, None], depths)[0, 0])
+    d20_base = float(cube["d20"][iy, ix])
+    d20_pert = float(compute_isotherm_depth(pert_15[:, None, None], depths, 20.0)[0, 0])
+    inv_base = float(cube["inversion"][iy, ix])
+    inv_pert = float(compute_inversion_intensity(pert_15[:, None, None], depths)[0, 0])
+    bar_base = float(cube["barrier_prob"][iy, ix])
+    bar_pert = float(torch.sigmoid(out_p["barrier_logit"][0, iy, ix]).item())
+
+    thermo_p = float(torch.linalg.norm(out_p["z_thermo"][0, :, iy, ix]).item())
+    halo_p = float(torch.linalg.norm(out_p["z_halo"][0, :, iy, ix]).item())
+    ekman_p = float(torch.linalg.norm(out_p["z_ekman"][0, :, iy, ix]).item())
+
+    return {
+        "lat": float(cfg.domain.lats[iy]),
+        "lon": float(cfg.domain.lons[ix]),
+        "depths_m": [round(float(v), 1) for v in dense_depths],
+        "perturbed_temp_c": [round(float(v), 3) for v in pert_dense],
+        "delta_temp_15_c": [round(float(p - b), 3) for p, b in zip(pert_15, base_15)],
+        "deltas": {
+            "tchp_kj_cm2": round(tchp_pert - tchp_base, 2),
+            "d20_m": round(d20_pert - d20_base, 1),
+            "bob_inversion_c": round(inv_pert - inv_base, 3),
+            "barrier_prob": round(bar_pert - bar_base, 3),
+        },
+        "latent_delta": {
+            "thermo": round(thermo_p - float(cube["thermo_norm"][iy, ix]), 3),
+            "halo": round(halo_p - float(cube["halo_norm"][iy, ix]), 3),
+            "ekman": round(ekman_p - float(cube["ekman_norm"][iy, ix]), 3),
         },
     }

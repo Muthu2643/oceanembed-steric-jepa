@@ -36,27 +36,49 @@ def download_cmems_products(
         "glorys12_thetao": ("cmems_mod_glo_phy_my_0.083deg_P1D-m", ["thetao", "so", "uo", "vo"]),
     }
 
+    fallbacks = {
+        "sst_ostia": ("METOFFICE-GLO-SST-L4-NRT-OBS-SST-V2", ["analysed_sst"]),
+        "ssh_duacs": ("SEALEVEL_GLO_PHY_L4_NRT_008_046", ["adt", "sla"]),
+        "glorys12_thetao": ("cmems_mod_glo_phy_anfc_0.083deg_P1D-m", ["thetao", "so", "uo", "vo"]),
+    }
+
     paths: dict[str, Path] = {}
     for key, (dataset_id, variables) in jobs.items():
         target = out / f"{key}_{start_date}_{end_date}.nc"
-        kwargs = {
-            "dataset_id": dataset_id,
-            "variables": variables,
-            "minimum_longitude": dom.lon_min,
-            "maximum_longitude": dom.lon_max,
-            "minimum_latitude": dom.lat_min,
-            "maximum_latitude": dom.lat_max,
-            "start_datetime": f"{start_date}T00:00:00",
-            "end_datetime": f"{end_date}T23:59:59",
-            "output_filename": target.name,
-            "output_directory": str(out),
-            "overwrite": True,
-        }
-        if key == "glorys12_thetao":
-            kwargs["minimum_depth"] = 0.0
-            kwargs["maximum_depth"] = 1050.0
-        copernicusmarine.subset(**kwargs)
-        paths[key] = target
+        candidates = [(dataset_id, variables)]
+        if key in fallbacks:
+            candidates.append(fallbacks[key])
+        last_err: Optional[Exception] = None
+        for ds_id, ds_vars in candidates:
+            kwargs = {
+                "dataset_id": ds_id,
+                "variables": ds_vars,
+                "minimum_longitude": dom.lon_min,
+                "maximum_longitude": dom.lon_max,
+                "minimum_latitude": dom.lat_min,
+                "maximum_latitude": dom.lat_max,
+                "start_datetime": f"{start_date}T00:00:00",
+                "end_datetime": f"{end_date}T23:59:59",
+                "output_filename": target.name,
+                "output_directory": str(out),
+                "overwrite": True,
+            }
+            if key == "glorys12_thetao":
+                kwargs["minimum_depth"] = 0.0
+                kwargs["maximum_depth"] = 1050.0
+            try:
+                print(f"Downloading {key} from {ds_id} ({start_date}..{end_date})...")
+                copernicusmarine.subset(**kwargs)
+                paths[key] = target
+                last_err = None
+                break
+            except Exception as exc:
+                last_err = exc
+                print(f"Note: {ds_id} failed for {key} ({exc}); checking fallback if available.")
+        if last_err is not None:
+            if key in ("glorys12_thetao", "sst_ostia"):
+                raise last_err
+            print(f"Warning: skipping optional {key}; downstream will use GLORYS/fallback.")
     return paths
 
 

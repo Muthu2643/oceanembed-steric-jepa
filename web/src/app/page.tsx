@@ -1,7 +1,8 @@
 "use client";
 
 import React, { useEffect, useMemo, useState } from "react";
-import { Activity, Compass, Layers, Waves } from "lucide-react";
+import { Activity, Compass, Download, Layers, Waves } from "lucide-react";
+import CounterfactualPanel from "@/components/CounterfactualPanel";
 import DiagnosticsPanel from "@/components/DiagnosticsPanel";
 import OceanHeatmapCanvas from "@/components/OceanHeatmapCanvas";
 import TransectCanvas from "@/components/TransectCanvas";
@@ -13,6 +14,7 @@ import {
   type MapLayer,
   type MetaResponse,
   type ProfileResponse,
+  type SimulateResponse,
   type SliceResponse,
   type TransectResponse,
 } from "@/lib/types";
@@ -40,7 +42,32 @@ export default function OceanEmbedDashboard() {
   const [sliceData, setSliceData] = useState<SliceResponse | null>(null);
   const [profileData, setProfileData] = useState<ProfileResponse | null>(null);
   const [transectData, setTransectData] = useState<TransectResponse | null>(null);
+  const [perturb, setPerturb] = useState<{ sst: number; sss: number; wind: number }>({
+    sst: 0,
+    sss: 0,
+    wind: 0,
+  });
+  const [simData, setSimData] = useState<SimulateResponse | null>(null);
+  const [simLoading, setSimLoading] = useState<boolean>(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  const exportProfileCsv = () => {
+    if (!profileData) return;
+    const rows = ["depth_m,steric_jepa_c,low_90_c,high_90_c,counterfactual_c"];
+    profileData.continuous_profile.depths_m.forEach((z, i) => {
+      const simT = simData ? simData.perturbed_temp_c[i] : "";
+      rows.push(
+        `${z},${profileData.continuous_profile.pred_temp_c[i]},${profileData.continuous_profile.low_90_c[i]},${profileData.continuous_profile.high_90_c[i]},${simT}`
+      );
+    });
+    const blob = new Blob([rows.join("\n")], { type: "text/csv;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `steric_jepa_${profileData.lat}N_${profileData.lon}E_day${dayIdx}.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
 
   const layerMeta = useMemo(
     () => LAYER_CATALOG.find((l) => l.id === layer) || LAYER_CATALOG[0],
@@ -108,6 +135,28 @@ export default function OceanEmbedDashboard() {
       .catch(() => {});
   }, [meta, dayIdx, transectAxis, transectCoord]);
 
+  // Fetch Causal Counterfactual simulation when perturbations are non-zero
+  useEffect(() => {
+    if (!meta || (perturb.sst === 0 && perturb.sss === 0 && perturb.wind === 0)) {
+      setSimData(null);
+      setSimLoading(false);
+      return;
+    }
+    const controller = new AbortController();
+    setSimLoading(true);
+    fetch(
+      `/api/simulate?day_idx=${dayIdx}&lat=${selectedLat}&lon=${selectedLon}&delta_sst=${perturb.sst}&delta_sss=${perturb.sss}&delta_wind=${perturb.wind}`,
+      { signal: controller.signal }
+    )
+      .then((r) => (r.ok ? r.json() : null))
+      .then((s: SimulateResponse | null) => {
+        if (s) setSimData(s);
+        setSimLoading(false);
+      })
+      .catch(() => setSimLoading(false));
+    return () => controller.abort();
+  }, [meta, dayIdx, selectedLat, selectedLon, perturb]);
+
   return (
     <main className="app-shell">
       {/* Top Mission-Control Header */}
@@ -143,7 +192,9 @@ export default function OceanEmbedDashboard() {
           <span className="status-dot" />
           <span className="mono" style={{ color: "var(--text-secondary)" }}>
             {meta
-              ? `${health ? `${health.mode} · ` : ""}Grid 101×241 · 15 Depths · Day ${dayIdx}/${meta.num_days - 1}`
+              ? `${health ? `${health.mode} (${health.data_source || meta.data_source || "nio"}) · ` : ""}${
+                  meta.dates_iso?.[dayIdx] ? `${meta.dates_iso[dayIdx]} · ` : ""
+                }Day ${dayIdx}/${meta.num_days - 1}`
               : "Connecting API & loading checkpoint..."}
           </span>
         </div>
@@ -219,7 +270,8 @@ export default function OceanEmbedDashboard() {
           <label className="control-label">
             <span>Timeline Day (Chronological Split)</span>
             <span className="mono" style={{ color: "var(--accent-teal)" }}>
-              Day {dayIdx} {meta?.test_days.includes(dayIdx) ? "(Blind Test)" : "(Train/Val)"}
+              {meta?.dates_iso?.[dayIdx] ? `${meta.dates_iso[dayIdx]} · ` : ""}Day {dayIdx}{" "}
+              {meta?.test_days.includes(dayIdx) ? "(Blind Test)" : "(Train/Val)"}
             </span>
           </label>
           <input
@@ -295,13 +347,26 @@ export default function OceanEmbedDashboard() {
               <Activity size={16} color="#2dd4bf" />
               Continuous Water-Column Profile vs. Argo & GLORYS12
             </div>
-            <span className="mono" style={{ fontSize: 11.5, color: "var(--accent-cyan)" }}>
-              {selectedLat.toFixed(2)}°N, {selectedLon.toFixed(2)}°E
-            </span>
+            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+              <span className="mono" style={{ fontSize: 11.5, color: "var(--accent-cyan)" }}>
+                {selectedLat.toFixed(2)}°N, {selectedLon.toFixed(2)}°E
+              </span>
+              {profileData && (
+                <button
+                  type="button"
+                  className="pill-btn"
+                  onClick={exportProfileCsv}
+                  style={{ display: "inline-flex", alignItems: "center", gap: 4 }}
+                  title="Download 50-point continuous profile CSV"
+                >
+                  <Download size={12} /> CSV
+                </button>
+              )}
+            </div>
           </div>
 
           {profileData ? (
-            <VerticalProfileChart profile={profileData} />
+            <VerticalProfileChart profile={profileData} simulation={simData} />
           ) : (
             <div style={{ padding: 60, textAlign: "center", color: "var(--text-muted)" }}>
               Select an ocean coordinate...
@@ -309,6 +374,15 @@ export default function OceanEmbedDashboard() {
           )}
         </div>
       </section>
+
+      <CounterfactualPanel
+        deltaSst={perturb.sst}
+        deltaSss={perturb.sss}
+        deltaWind={perturb.wind}
+        onChange={setPerturb}
+        simulation={simData}
+        loading={simLoading}
+      />
 
       {/* Secondary Row: Vertical Ocean Transect + INCOIS Diagnostics / Benchmarks */}
       <section className="secondary-grid">

@@ -94,6 +94,13 @@ def prepare_chronological_splits(
         test_casts=test_casts,
         sss_raw=sss_raw,
         ssh_raw=ssh_raw,
+        channel_mean=train_stats.mean.astype(np.float32),
+        channel_std=train_stats.std.astype(np.float32),
+        dates_iso=[
+            str(np.datetime64("2023-01-01") + np.timedelta64(int(d), "D"))
+            for d in range(num_days)
+        ],
+        data_source=f"synthetic_nio:{num_days}d",
     )
 
 
@@ -104,7 +111,7 @@ def _eval_grid_predictions_at_casts(
     depths_m: np.ndarray,
 ) -> Dict[str, float]:
     """Compare discrete 15-depth gridded baselines against continuous held-out Argo casts."""
-    preds, obs, bob_p, bob_o = [], [], [], []
+    preds, obs, bob_p, bob_o, as_p, as_o = [], [], [], [], [], []
     for c in casts:
         col = grid_preds[c.day_idx][:, c.lat_idx, c.lon_idx]
         p_z = sample_profile_at_continuous_depths(col, depths_m, c.depths_m)
@@ -113,10 +120,66 @@ def _eval_grid_predictions_at_casts(
         if c.subbasin_id == 2:
             bob_p.append(p_z)
             bob_o.append(c.temps_c)
+        elif c.subbasin_id == 1:
+            as_p.append(p_z)
+            as_o.append(c.temps_c)
     all_m = compute_point_metrics(np.concatenate(preds), np.concatenate(obs))
     bob_m = compute_point_metrics(np.concatenate(bob_p), np.concatenate(bob_o)) if bob_p else {"rmse": float("nan")}
+    as_m = compute_point_metrics(np.concatenate(as_p), np.concatenate(as_o)) if as_p else {"rmse": float("nan")}
     all_m["bob_rmse"] = bob_m["rmse"]
+    all_m["as_rmse"] = as_m["rmse"]
     return all_m
+
+
+def evaluate_baselines_on_splits(
+    splits: PreparedSplits,
+    cfg: ProjectConfig,
+    epochs: int,
+    device: torch.device,
+) -> Dict[str, Dict[str, float]]:
+    """Evaluate Climatology, GLORYS12, Ridge MLR, 2D U-Net, and Conv2D+GRU on test casts."""
+    depths_m = cfg.domain.depths_array
+    eval_casts = splits.test_casts if splits.test_casts else splits.val_casts
+    eval_days = splits.test_days if len(splits.test_days) > 0 else splits.val_days
+    results: Dict[str, Dict[str, float]] = {}
+    if not eval_casts or len(eval_days) == 0:
+        return results
+
+    # 1. Climatology Baseline
+    clim_preds = {int(d): splits.clim_grid for d in eval_days}
+    results["Climatology"] = _eval_grid_predictions_at_casts(clim_preds, splits, eval_casts, depths_m)
+
+    # 2. GLORYS12 Reanalysis Target (interpolated cleanly at cast depths)
+    glorys_preds = {int(d): splits.glorys_temp[int(d)] for d in eval_days}
+    results["GLORYS12 Reanalysis"] = _eval_grid_predictions_at_casts(glorys_preds, splits, eval_casts, depths_m)
+
+    # 3. Ridge MLR (ARMOR3D Step-1 equivalent)
+    mlr = MultipleLinearRegressionBaseline(num_depths=len(depths_m))
+    mlr.fit(splits.x_norm[splits.train_days], splits.glorys_temp[splits.train_days], splits.ocean_mask)
+    mlr_test = mlr.predict(splits.x_norm[eval_days], splits.ocean_mask)
+    mlr_preds = {int(d): mlr_test[idx] for idx, d in enumerate(eval_days)}
+    results["Ridge MLR (ARMOR3D)"] = _eval_grid_predictions_at_casts(mlr_preds, splits, eval_casts, depths_m)
+    del mlr, mlr_test, mlr_preds
+    gc.collect()
+
+    clim_t = torch.from_numpy(np.nan_to_num(splits.clim_grid, nan=0.0)).to(device)
+    for name, cls in [
+        ("2D U-Net", SpatialUNetBaseline),
+        ("Conv2D+GRU (SIH-Proto)", ConvGRUPrototypeBaseline),
+    ]:
+        net = cls(in_channels=splits.x_norm.shape[1], num_depths=len(depths_m)).to(device)
+        _train_torch_grid_baseline(net, splits, cfg, epochs=epochs, device=device)
+        net.eval()
+        with torch.no_grad():
+            preds_map = {}
+            for d in eval_days:
+                x_seq = build_window_batch(splits.x_norm, np.array([d]), cfg.domain.temporal_window_days).to(device)
+                preds_map[int(d)] = net(x_seq, clim_t.unsqueeze(0))[0].cpu().numpy()
+        results[name] = _eval_grid_predictions_at_casts(preds_map, splits, eval_casts, depths_m)
+        del net, preds_map
+        gc.collect()
+
+    return results
 
 
 def _train_torch_grid_baseline(
@@ -149,6 +212,7 @@ def _train_torch_grid_baseline(
 def run_benchmark(num_days: int = 60, epochs: int = 6, hidden_dim: int = 64) -> Dict[str, Dict[str, float]]:
     """Run full comparison of baselines vs. STERIC-JEPA on held-out NIO Argo profiles."""
     cfg = ProjectConfig()
+    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     cfg = ProjectConfig(
         domain=cfg.domain,
         model=ModelConfig(hidden_dim=hidden_dim, num_basis_modes=12),
@@ -156,11 +220,10 @@ def run_benchmark(num_days: int = 60, epochs: int = 6, hidden_dim: int = 64) -> 
             seed=cfg.training.seed,
             epochs_stage1=epochs,
             epochs_stage2=max(2, epochs // 2),
-            batch_size=2,
+            batch_size=1 if dev.type == "cpu" else 2,
             lr=1e-3,
         ),
     )
-    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     splits = prepare_chronological_splits(num_days=num_days, cfg=cfg)
     depths_m = cfg.domain.depths_array
 
@@ -203,11 +266,12 @@ def run_benchmark(num_days: int = 60, epochs: int = 6, hidden_dim: int = 64) -> 
             x_seq = build_window_batch(splits.x_norm, np.array([d]), cfg.domain.temporal_window_days).to(dev)
             cgru_preds[int(d)] = cgru(x_seq, clim_t.unsqueeze(0))[0].cpu().numpy()
     results["Conv2D+GRU (SIH-Proto)"] = _eval_grid_predictions_at_casts(cgru_preds, splits, splits.test_casts, depths_m)
-    del cgru, cgru_preds
+    del clim_preds, cgru, cgru_preds, clim_t
     gc.collect()
 
     # 5. STERIC-JEPA (Stage-1 only vs Stage-1 + Stage-2 Argo + Conformal)
     model, calibrator, _ = train_steric_jepa(splits, cfg, device=dev, use_jepa=True, use_steric_orth=True, use_stage2_argo=True)
+    clim_t = torch.from_numpy(np.nan_to_num(splits.clim_grid, nan=0.0)).to(dev)
 
     for label, apply_s2 in [("STERIC-JEPA (Stage1)", False), ("STERIC-JEPA (Full+Argo+Conf)", True)]:
         p_mean, p_std, obs_t, z_all, sb_all = predict_on_casts(

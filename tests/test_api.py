@@ -12,6 +12,7 @@ from steric_jepa.api.server import (
     get_vertical_profile,
     health,
     metadata,
+    simulate_counterfactual,
 )
 
 
@@ -47,6 +48,14 @@ def test_fastapi_handlers_return_valid_payloads():
         bench = get_benchmarks()
         assert len(bench["models"]) == 4
         assert len(bench["depth_bands"]) >= 3
+
+        sim = simulate_counterfactual(
+            day_idx=test_day, lat=15.0, lon=88.0, delta_sst=-1.8, delta_sss=-2.0, delta_wind=14.0
+        )
+        assert len(sim["depths_m"]) == 50
+        assert len(sim["perturbed_temp_c"]) == 50
+        assert set(sim["deltas"].keys()) == {"tchp_kj_cm2", "d20_m", "bob_inversion_c", "barrier_prob"}
+        assert any(abs(v) > 0.0 for v in sim["latent_delta"].values())
     finally:
         _compute_benchmark_summary.cache_clear()
         _reconstruct_day_cube.cache_clear()

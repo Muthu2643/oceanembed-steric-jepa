@@ -138,8 +138,29 @@ export interface MetaResponse {
   train_days: number[];
   val_days: number[];
   test_days: number[];
+  dates_iso?: string[] | null;
+  data_source?: string;
   subbasin_map: number[][];
   ocean_mask: number[][];
+}
+
+export interface SimulateResponse {
+  lat: number;
+  lon: number;
+  depths_m: number[];
+  perturbed_temp_c: number[];
+  delta_temp_15_c: number[];
+  deltas: {
+    tchp_kj_cm2: number;
+    d20_m: number;
+    bob_inversion_c: number;
+    barrier_prob: number;
+  };
+  latent_delta: {
+    thermo: number;
+    halo: number;
+    ekman: number;
+  };
 }
 
 export interface ArgoMarker {
@@ -221,6 +242,7 @@ export interface HealthResponse {
   model: string;
   domain: string;
   mode: string;
+  data_source?: string;
   kaggle_t4_metrics?: KaggleMetrics | null;
 }
 

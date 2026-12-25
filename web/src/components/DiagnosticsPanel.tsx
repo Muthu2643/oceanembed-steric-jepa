@@ -140,7 +140,8 @@ export default function DiagnosticsPanel({ profile, benchmarks }: DiagnosticsPan
               }}
             >
               <span style={{ color: "#bae6fd", fontWeight: 600 }}>
-                Hugging Face GPU Checkpoint ({benchmarks.kaggle_t4_metrics.device?.toUpperCase() || "CUDA"})
+                Hugging Face GPU Checkpoint ({benchmarks.kaggle_t4_metrics.device?.toUpperCase() || "CUDA"}
+                {benchmarks.kaggle_t4_metrics.data_source ? ` · ${benchmarks.kaggle_t4_metrics.data_source}` : ""})
               </span>
               <span className="mono" style={{ color: "#e0f2fe" }}>
                 RMSE {benchmarks.kaggle_t4_metrics.rmse.toFixed(3)}°C · r={benchmarks.kaggle_t4_metrics.r.toFixed(4)}

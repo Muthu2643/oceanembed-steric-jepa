@@ -1,13 +1,14 @@
 "use client";
 
 import React from "react";
-import type { ProfileResponse } from "@/lib/types";
+import type { ProfileResponse, SimulateResponse } from "@/lib/types";
 
 interface VerticalProfileChartProps {
   profile: ProfileResponse;
+  simulation?: SimulateResponse | null;
 }
 
-export default function VerticalProfileChart({ profile }: VerticalProfileChartProps) {
+export default function VerticalProfileChart({ profile, simulation }: VerticalProfileChartProps) {
   const width = 540;
   const height = 370;
   const pad = { top: 20, right: 20, bottom: 42, left: 54 };
@@ -20,6 +21,7 @@ export default function VerticalProfileChart({ profile }: VerticalProfileChartPr
     ...cont.high_90_c,
     ...profile.glorys_temp_c,
     ...profile.clim_temp_c,
+    ...(simulation ? simulation.perturbed_temp_c : []),
     ...(profile.nearest_argo ? profile.nearest_argo.temps_c : []),
   ].filter((v) => Number.isFinite(v));
 
@@ -143,6 +145,17 @@ export default function VerticalProfileChart({ profile }: VerticalProfileChartPr
         {/* Continuous STERIC-JEPA 50-Point Line */}
         <path d={linePath(cont.depths_m, cont.pred_temp_c)} fill="none" stroke="#38bdf8" strokeWidth={2.6} />
 
+        {/* Causal Counterfactual Perturbed Profile */}
+        {simulation && (
+          <path
+            d={linePath(simulation.depths_m, simulation.perturbed_temp_c)}
+            fill="none"
+            stroke="#fb7185"
+            strokeWidth={2.4}
+            strokeDasharray="5 3"
+          />
+        )}
+
         {/* Nearest Real Argo Float Observations */}
         {profile.nearest_argo &&
           profile.nearest_argo.depths_m.map((z, i) => (
@@ -170,6 +183,11 @@ export default function VerticalProfileChart({ profile }: VerticalProfileChartPr
         <span>
           <span style={{ color: "#38bdf8", fontWeight: 700 }}>━━</span> STERIC-JEPA (50-pt Continuous)
         </span>
+        {simulation && (
+          <span>
+            <span style={{ color: "#fb7185", fontWeight: 700 }}>╍╍</span> Counterfactual Perturbed
+          </span>
+        )}
         <span>
           <span style={{ color: "rgba(56,189,248,0.65)", fontWeight: 700 }}>██</span> 90% Conformal Band
         </span>

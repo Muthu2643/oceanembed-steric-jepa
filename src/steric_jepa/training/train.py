@@ -39,6 +39,10 @@ class PreparedSplits:
     test_casts: List[ArgoCast]
     sss_raw: Optional[np.ndarray] = None
     ssh_raw: Optional[np.ndarray] = None
+    channel_mean: Optional[np.ndarray] = None
+    channel_std: Optional[np.ndarray] = None
+    dates_iso: Optional[List[str]] = None
+    data_source: str = "synthetic_nio"
 
 
 def build_window_batch(

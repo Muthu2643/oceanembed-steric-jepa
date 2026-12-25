@@ -113,6 +113,13 @@ def save_prepared_splits_npz(splits: PreparedSplits, path: str | Path) -> Path:
         payload["sss_raw"] = splits.sss_raw
     if splits.ssh_raw is not None:
         payload["ssh_raw"] = splits.ssh_raw
+    if splits.channel_mean is not None:
+        payload["channel_mean"] = np.asarray(splits.channel_mean, dtype=np.float32)
+    if splits.channel_std is not None:
+        payload["channel_std"] = np.asarray(splits.channel_std, dtype=np.float32)
+    if splits.dates_iso is not None:
+        payload["dates_iso"] = np.asarray(splits.dates_iso, dtype="<U32")
+    payload["data_source"] = np.asarray([splits.data_source], dtype="<U128")
     for prefix, casts in [
         ("train_casts", splits.train_casts),
         ("val_casts", splits.val_casts),
@@ -146,7 +153,65 @@ def load_prepared_splits_npz(path: str | Path) -> PreparedSplits:
             test_casts=_unpack_casts(d, "test_casts"),
             sss_raw=d["sss_raw"].astype(np.float32) if "sss_raw" in d else None,
             ssh_raw=d["ssh_raw"].astype(np.float32) if "ssh_raw" in d else None,
+            channel_mean=d["channel_mean"].astype(np.float32) if "channel_mean" in d else None,
+            channel_std=d["channel_std"].astype(np.float32) if "channel_std" in d else None,
+            dates_iso=[str(x) for x in d["dates_iso"]] if "dates_iso" in d else None,
+            data_source=str(d["data_source"][0]) if "data_source" in d else "cached_npz",
         )
+
+
+def slice_serving_splits(splits: PreparedSplits, keep_days: int = 24) -> PreparedSplits:
+    """Slice trailing causal+test days into a lightweight serving bundle preserving train stats."""
+    total_days = int(splits.x_norm.shape[0])
+    keep = min(max(1, keep_days), total_days)
+    start = total_days - keep
+
+    def _shift_casts(casts: List[ArgoCast]) -> List[ArgoCast]:
+        out: List[ArgoCast] = []
+        for c in casts:
+            if c.day_idx >= start:
+                out.append(
+                    ArgoCast(
+                        day_idx=int(c.day_idx - start),
+                        lat_idx=c.lat_idx,
+                        lon_idx=c.lon_idx,
+                        lat=c.lat,
+                        lon=c.lon,
+                        depths_m=c.depths_m,
+                        temps_c=c.temps_c,
+                        glorys_temps_c=c.glorys_temps_c,
+                        subbasin_id=c.subbasin_id,
+                    )
+                )
+        return out
+
+    def _shift_days(days: np.ndarray) -> np.ndarray:
+        return (days[days >= start] - start).astype(np.int64)
+
+    return PreparedSplits(
+        x_norm=splits.x_norm[start:].astype(np.float32),
+        sst_raw=splits.sst_raw[start:].astype(np.float32),
+        glorys_temp=splits.glorys_temp[start:].astype(np.float32),
+        clim_grid=splits.clim_grid.astype(np.float32),
+        ocean_mask=splits.ocean_mask.astype(bool),
+        subbasin_map=splits.subbasin_map.astype(np.int64),
+        thermosteric_eta=splits.thermosteric_eta[start:].astype(np.float32),
+        halosteric_eta=splits.halosteric_eta[start:].astype(np.float32),
+        mld_m=splits.mld_m[start:].astype(np.float32),
+        barrier_flag=splits.barrier_flag[start:].astype(np.float32),
+        train_days=_shift_days(splits.train_days),
+        val_days=_shift_days(splits.val_days),
+        test_days=_shift_days(splits.test_days),
+        train_casts=_shift_casts(splits.train_casts),
+        val_casts=_shift_casts(splits.val_casts),
+        test_casts=_shift_casts(splits.test_casts),
+        sss_raw=splits.sss_raw[start:].astype(np.float32) if splits.sss_raw is not None else None,
+        ssh_raw=splits.ssh_raw[start:].astype(np.float32) if splits.ssh_raw is not None else None,
+        channel_mean=splits.channel_mean,
+        channel_std=splits.channel_std,
+        dates_iso=splits.dates_iso[start:] if splits.dates_iso else None,
+        data_source=splits.data_source,
+    )
 
 
 def _find_coord(ds: xr.Dataset, candidates: Iterable[str]) -> str:
@@ -163,12 +228,33 @@ def _find_var(ds: xr.Dataset, candidates: Iterable[str]) -> str:
     raise KeyError(f"None of {list(candidates)} found in dataset vars {list(ds.data_vars)}")
 
 
-def _find_matching_file(raw_dir: Path, patterns: Iterable[str]) -> Optional[Path]:
+def _find_matching_files(raw_dir: Path, patterns: Iterable[str]) -> List[Path]:
     for pat in patterns:
         hits = sorted(raw_dir.glob(pat))
         if hits:
-            return hits[0]
-    return None
+            return hits
+    return []
+
+
+def _find_matching_file(raw_dir: Path, patterns: Iterable[str]) -> Optional[Path]:
+    hits = _find_matching_files(raw_dir, patterns)
+    return hits[0] if hits else None
+
+
+def _align_to_target_dates(
+    da: xr.DataArray,
+    time_name: str,
+    target_dates: np.ndarray,
+) -> xr.DataArray:
+    """Average sub-daily steps (e.g., 6-hourly CCMP) to daily bins and align by exact date."""
+    da_daily = da.assign_coords({time_name: da[time_name].values.astype("datetime64[D]")})
+    if len(np.unique(da_daily[time_name].values)) < da_daily.sizes[time_name]:
+        da_daily = da_daily.groupby(time_name).mean(skipna=True)
+    else:
+        _, first_idx = np.unique(da_daily[time_name].values, return_index=True)
+        da_daily = da_daily.isel({time_name: np.sort(first_idx)})
+    tgt_d = target_dates.astype("datetime64[D]")
+    return da_daily.reindex({time_name: tgt_d}, method="nearest")
 
 
 def _regrid_daily_stack(
@@ -181,7 +267,10 @@ def _regrid_daily_stack(
     res_deg: float,
     depth_name: Optional[str] = None,
     target_depths: Optional[np.ndarray] = None,
+    target_dates: Optional[np.ndarray] = None,
 ) -> np.ndarray:
+    if target_dates is not None:
+        da = _align_to_target_dates(da, time_name, target_dates)
     src_lats = da[lat_name].values
     src_lons = da[lon_name].values
     src_res = float(np.median(np.abs(np.diff(np.sort(src_lats))))) if len(src_lats) > 1 else res_deg
@@ -369,7 +458,9 @@ def build_real_nio_splits(
         lat_s = _find_coord(ds_sst, ["latitude", "lat"])
         lon_s = _find_coord(ds_sst, ["longitude", "lon"])
         v_s = _find_var(ds_sst, ["analysed_sst", "sst", "SST"])
-        sst = _regrid_daily_stack(ds_sst[v_s], lat_s, lon_s, t_s, dom.lats, dom.lons, dom.resolution_deg)
+        sst = _regrid_daily_stack(
+            ds_sst[v_s], lat_s, lon_s, t_s, dom.lats, dom.lons, dom.resolution_deg, target_dates=dates
+        )
         if np.nanmean(sst) > 150.0:
             sst = (sst - 273.15).astype(np.float32)
 
@@ -379,7 +470,9 @@ def build_real_nio_splits(
             lat_sa = _find_coord(ds_sss, ["latitude", "lat"])
             lon_sa = _find_coord(ds_sss, ["longitude", "lon"])
             v_sa = _find_var(ds_sss, ["sos", "sss", "SSS"])
-            sss = _regrid_daily_stack(ds_sss[v_sa], lat_sa, lon_sa, t_sa, dom.lats, dom.lons, dom.resolution_deg)
+            sss = _regrid_daily_stack(
+                ds_sss[v_sa], lat_sa, lon_sa, t_sa, dom.lats, dom.lons, dom.resolution_deg, target_dates=dates
+            )
     else:
         sss = glorys_sal[:, 0].copy()
 
@@ -389,34 +482,36 @@ def build_real_nio_splits(
             lat_sh = _find_coord(ds_ssh, ["latitude", "lat"])
             lon_sh = _find_coord(ds_ssh, ["longitude", "lon"])
             v_sh = _find_var(ds_ssh, ["adt", "sla", "zos", "ssh"])
-            ssh = _regrid_daily_stack(ds_ssh[v_sh], lat_sh, lon_sh, t_sh, dom.lats, dom.lons, dom.resolution_deg)
+            ssh = _regrid_daily_stack(
+                ds_ssh[v_sh], lat_sh, lon_sh, t_sh, dom.lats, dom.lons, dom.resolution_deg, target_dates=dates
+            )
     else:
         ssh = np.zeros_like(sst)
 
-    # Align temporal length cleanly across datasets
-    num_days = min(glorys_temp.shape[0], sst.shape[0], sss.shape[0], ssh.shape[0])
-    glorys_temp = glorys_temp[:num_days]
-    glorys_sal = glorys_sal[:num_days]
-    sst = sst[:num_days]
-    sss = sss[:num_days]
-    ssh = ssh[:num_days]
-    u_curr = u_curr[:num_days]
-    v_curr = v_curr[:num_days]
-    dates = dates[:num_days]
+    num_days = int(glorys_temp.shape[0])
 
-    # Optional winds from CCMP directory or climatological monsoon fallback
+    # Optional multi-granule winds from CCMP directory (6-hourly averaged -> daily)
     u_wind = np.zeros_like(sst)
     v_wind = np.zeros_like(sst)
-    winds_p = _find_matching_file(root, ["ccmp*.nc", "*wind*.nc", "ccmp_winds/*.nc"])
-    if winds_p:
-        with xr.open_dataset(winds_p) as ds_w:
-            t_w = _find_coord(ds_w, ["time", "TIME"])
-            lat_w = _find_coord(ds_w, ["latitude", "lat"])
-            lon_w = _find_coord(ds_w, ["longitude", "lon"])
-            uw_v = _find_var(ds_w, ["uwnd", "u10", "u_wind"])
-            vw_v = _find_var(ds_w, ["vwnd", "v10", "v_wind"])
-            u_wind = _regrid_daily_stack(ds_w[uw_v], lat_w, lon_w, t_w, dom.lats, dom.lons, dom.resolution_deg)[:num_days]
-            v_wind = _regrid_daily_stack(ds_w[vw_v], lat_w, lon_w, t_w, dom.lats, dom.lons, dom.resolution_deg)[:num_days]
+    wind_files = _find_matching_files(root, ["ccmp_winds/*.nc", "ccmp*.nc", "*wind*.nc"])
+    if wind_files:
+        w_datasets = [xr.open_dataset(wf) for wf in wind_files]
+        try:
+            t_w = _find_coord(w_datasets[0], ["time", "TIME"])
+            lat_w = _find_coord(w_datasets[0], ["latitude", "lat"])
+            lon_w = _find_coord(w_datasets[0], ["longitude", "lon"])
+            uw_v = _find_var(w_datasets[0], ["uwnd", "u10", "u_wind"])
+            vw_v = _find_var(w_datasets[0], ["vwnd", "v10", "v_wind"])
+            ds_w = w_datasets[0] if len(w_datasets) == 1 else xr.concat(w_datasets, dim=t_w).sortby(t_w)
+            u_wind = _regrid_daily_stack(
+                ds_w[uw_v], lat_w, lon_w, t_w, dom.lats, dom.lons, dom.resolution_deg, target_dates=dates
+            )
+            v_wind = _regrid_daily_stack(
+                ds_w[vw_v], lat_w, lon_w, t_w, dom.lats, dom.lons, dom.resolution_deg, target_dates=dates
+            )
+        finally:
+            for wd in w_datasets:
+                wd.close()
 
     ocean_mask = np.isfinite(glorys_temp[0, 0]) & np.isfinite(sst[0])
     subbasin_map = compute_nio_subbasins(dom.lats, dom.lons, ocean_mask)
@@ -494,4 +589,8 @@ def build_real_nio_splits(
         test_casts=test_casts,
         sss_raw=sss_raw,
         ssh_raw=ssh_raw,
+        channel_mean=train_stats.mean.astype(np.float32),
+        channel_std=train_stats.std.astype(np.float32),
+        dates_iso=[str(d) for d in dates.astype("datetime64[D]")],
+        data_source="cmems+argo",
     )

@@ -33,4 +33,4 @@
 !python kaggle/kaggle_pipeline.py --stage train --data-source auto --epochs-s1 25 --epochs-s2 15 --hidden-dim 64 --basis-modes 12 --push-hf
 ```
 
-`demo_steric_jepa_v2.pt` and `benchmark_metrics.json` are uploaded automatically to Hugging Face and displayed live by your Vercel deployment (`https://oceanembed-steric-jepa.vercel.app/`).
+`demo_steric_jepa_v2.pt`, `serving_splits.npz`, and `benchmark_metrics.json` (including multi-baseline + depth-band comparisons) are uploaded automatically to Hugging Face and served live by your Vercel deployment (`https://oceanembed-steric-jepa.vercel.app/`).

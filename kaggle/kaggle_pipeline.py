@@ -22,17 +22,23 @@ import numpy as np
 import torch
 
 from steric_jepa.config import ModelConfig, ProjectConfig, TrainingConfig
+from steric_jepa.data.argo_matching import sample_profile_at_continuous_depths
 from steric_jepa.data.real_nio import (
     build_real_nio_splits,
     load_prepared_splits_npz,
     save_prepared_splits_npz,
+    slice_serving_splits,
 )
 from steric_jepa.physics.ocean_metrics import (
     compute_gaussian_crps,
     compute_picp,
     compute_point_metrics,
 )
-from steric_jepa.training.evaluate import prepare_chronological_splits
+from steric_jepa.training.evaluate import (
+    _eval_grid_predictions_at_casts,
+    evaluate_baselines_on_splits,
+    prepare_chronological_splits,
+)
 from steric_jepa.training.train import PreparedSplits, predict_on_casts, save_checkpoint, train_steric_jepa
 
 
@@ -233,7 +239,10 @@ def run_train(args: argparse.Namespace) -> None:
     save_checkpoint(ckpt_path, model, calibrator, cfg)
 
     eval_casts = splits.test_casts if splits.test_casts else splits.val_casts
-    p_mean, p_std, obs_t, z_all, sb_all = predict_on_casts(
+    p_s1, p_std1, obs_t, z_all, sb_all = predict_on_casts(
+        model, splits, eval_casts, cfg, device, apply_stage2=False
+    )
+    p_mean, p_std, _, _, _ = predict_on_casts(
         model, splits, eval_casts, cfg, device, apply_stage2=True
     )
     low, high, eff_std = calibrator.predict_intervals(p_mean, p_std, z_all, sb_all)
@@ -243,20 +252,89 @@ def run_train(args: argparse.Namespace) -> None:
     metrics["crps"] = compute_gaussian_crps(p_mean, eff_std, obs_t)
     metrics["picp_90"] = compute_picp(low, high, obs_t)
     metrics["device"] = str(device)
-    metrics["data_source"] = data_tag
+    metrics["data_source"] = f"{data_tag} ({splits.data_source})"
     metrics["hidden_dim"] = args.hidden_dim
     metrics["basis_modes"] = args.basis_modes
     metrics["n_test_casts"] = len(eval_casts)
     metrics["stage1_final_loss"] = float(history["stage1_loss"][-1]) if history["stage1_loss"] else None
     metrics["stage2_final_loss"] = float(history["stage2_loss"][-1]) if history["stage2_loss"] else None
 
+    # Full baseline & depth-band suite (stored in benchmark_metrics.json for zero-cost dashboard display)
+    m_s1 = compute_point_metrics(p_s1, obs_t)
+    m_s1["bob_rmse"] = compute_point_metrics(p_s1[sb_all == 2], obs_t[sb_all == 2])["rmse"]
+    models_table = []
+    baseline_res = {}
+    if not args.skip_baselines:
+        baseline_res = evaluate_baselines_on_splits(
+            splits, cfg, epochs=max(4, args.epochs_s1 // 3), device=device
+        )
+        for bname, bm in baseline_res.items():
+            models_table.append({
+                "name": bname,
+                "rmse": round(float(bm["rmse"]), 3),
+                "bias": round(float(bm["bias"]), 3),
+                "r": round(float(bm["r"]), 4),
+                "bob_rmse": round(float(bm["bob_rmse"]), 3),
+            })
+
+    models_table.append({
+        "name": "STERIC-JEPA (Stage 1)",
+        "rmse": round(float(m_s1["rmse"]), 3),
+        "bias": round(float(m_s1["bias"]), 3),
+        "r": round(float(m_s1["r"]), 4),
+        "bob_rmse": round(float(m_s1["bob_rmse"]), 3),
+    })
+    models_table.append({
+        "name": "STERIC-JEPA (Full + Argo + Conformal)",
+        "rmse": round(float(metrics["rmse"]), 3),
+        "bias": round(float(metrics["bias"]), 3),
+        "r": round(float(metrics["r"]), 4),
+        "crps": round(float(metrics["crps"]), 3),
+        "picp_90": round(float(metrics["picp_90"]), 3),
+        "bob_rmse": round(float(metrics["bob_rmse"]), 3),
+        "as_rmse": round(float(metrics["as_rmse"]), 3),
+    })
+
+    clim_pts = np.concatenate([
+        np.interp(c.depths_m, cfg.domain.depths_array, splits.clim_grid[:, c.lat_idx, c.lon_idx])
+        for c in eval_casts
+    ]).astype(np.float32)
+    glorys_pts = np.concatenate([c.glorys_temps_c for c in eval_casts]).astype(np.float32)
+    depth_bands = []
+    for label, z0, z1 in [
+        ("0–50 m (Mixed/Barrier)", 0.0, 50.0),
+        ("50–150 m (Thermocline)", 50.0, 150.0),
+        ("150–400 m (Upper Meso)", 150.0, 400.0),
+        ("400–1000 m (Deep)", 400.0, 1005.0),
+    ]:
+        sel = (z_all >= z0) & (z_all < z1)
+        if np.any(sel):
+            depth_bands.append({
+                "band": label,
+                "climatology_rmse": round(compute_point_metrics(clim_pts[sel], obs_t[sel])["rmse"], 3),
+                "glorys_rmse": round(compute_point_metrics(glorys_pts[sel], obs_t[sel])["rmse"], 3),
+                "steric_stage1_rmse": round(compute_point_metrics(p_s1[sel], obs_t[sel])["rmse"], 3),
+                "steric_full_rmse": round(compute_point_metrics(p_mean[sel], obs_t[sel])["rmse"], 3),
+                "count": int(np.sum(sel)),
+            })
+
+    metrics["models"] = models_table
+    metrics["depth_bands"] = depth_bands
+    metrics["n_obs_points"] = int(len(obs_t))
+
+    serving_npz = out_dir / "serving_splits.npz"
+    serving_splits = slice_serving_splits(splits, keep_days=args.serving_days)
+    save_prepared_splits_npz(serving_splits, serving_npz)
+    print(f"Exported compact serving slice -> {serving_npz} ({serving_npz.stat().st_size / 1e6:.2f} MB)")
+
     metrics_path = out_dir / "benchmark_metrics.json"
     metrics_path.write_text(json.dumps(metrics, indent=2), encoding="utf-8")
-    print("Evaluation Metrics:", json.dumps(metrics, indent=2))
+    print("Evaluation Metrics:", json.dumps({k: v for k, v in metrics.items() if k not in ("models", "depth_bands")}, indent=2))
 
     if args.push_hf:
         _upload_file_to_hf(ckpt_path, args.model_repo, "model", ckpt_path.name)
         _upload_file_to_hf(metrics_path, args.model_repo, "model", "benchmark_metrics.json")
+        _upload_file_to_hf(serving_npz, args.model_repo, "model", "serving_splits.npz")
 
 
 def main() -> None:
@@ -274,6 +352,8 @@ def main() -> None:
     parser.add_argument("--hidden-dim", type=int, default=64)
     parser.add_argument("--basis-modes", type=int, default=12)
     parser.add_argument("--no-amp", action="store_true")
+    parser.add_argument("--skip-baselines", action="store_true")
+    parser.add_argument("--serving-days", type=int, default=24)
     parser.add_argument("--work-dir", default="checkpoints")
     parser.add_argument("--checkpoint-name", default="demo_steric_jepa_v2.pt")
     parser.add_argument("--dataset-repo", default=DEFAULT_HF_DATASET_REPO)
