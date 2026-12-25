@@ -1,0 +1,38 @@
+name: OceanEmbed STERIC-JEPA CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+jobs:
+  python-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - name: Set up Python & install deps
+        run: |
+          uv python install 3.12
+          uv sync --extra dev
+      - name: Run pytest
+        run: uv run pytest -v
+
+  web-build:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Install & build Next.js
+        run: |
+          npm ci
+          npm run build

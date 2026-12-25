@@ -1,0 +1,68 @@
+domain:
+  name: north_indian_ocean
+  lat_min: 5.0
+  lat_max: 30.0
+  lon_min: 45.0
+  lon_max: 105.0
+  resolution_deg: 0.25
+  standard_depths_m: [0, 5, 10, 20, 30, 50, 75, 100, 125, 150, 200, 300, 500, 700, 1000]
+  temporal_window_days: 15
+
+datasets:
+  sst:
+    product_id: "METOFFICE-GLO-SST-L4-REP-OBS-SST"
+    doi: "https://doi.org/10.48670/moi-00168"
+    native_res_deg: 0.05
+    variable: "analysed_sst"
+  sss:
+    product_id: "MULTIOBS_GLO_PHY_S_SURFACE_MYNRT_015_013"
+    doi: "https://doi.org/10.48670/moi-00051"
+    native_res_deg: 0.125
+    variable: "sos"
+  ssh:
+    product_id: "SEALEVEL_GLO_PHY_L4_MY_008_047"
+    doi: "https://doi.org/10.48670/moi-00145"
+    native_res_deg: 0.25
+    variable: "adt"
+  currents:
+    product_id: "OSCAR_L4_OC_FINAL_V2.0"
+    url: "https://podaac.jpl.nasa.gov/dataset/OSCAR_L4_OC_FINAL_V2.0"
+    native_res_deg: 0.25
+    variables: ["u", "v"]
+  winds:
+    product_id: "CCMP_WINDS_10M6HR_L4_V3.1"
+    url: "https://podaac.jpl.nasa.gov/dataset/CCMP_WINDS_10M6HR_L4_V3.1"
+    native_res_deg: 0.25
+    variables: ["uwnd", "vwnd"]
+  target_reanalysis:
+    product_id: "cmems_mod_glo_phy_my_0.083deg_P1D-m"
+    doi: "https://doi.org/10.48670/moi-00021"
+    native_res_deg: 0.083333
+    variable: "thetao"
+  validation_argo:
+    source: "INCOIS LAS / Coriolis Argo ERDDAP"
+    doi: "https://doi.org/10.17882/42182"
+
+model:
+  latent_dim: 128
+  subspaces:
+    thermo: 48
+    halo: 32
+    ekman: 24
+    topo: 24
+  num_basis_modes: 12
+  hidden_dim: 128
+  ema_momentum: 0.996
+
+training:
+  seed: 42
+  epochs_stage1: 25
+  epochs_stage2: 15
+  batch_size: 4
+  lr: 1.0e-3
+  lambda_jepa: 0.5
+  lambda_orth: 0.2
+  lambda_aux_steric: 0.2
+  lambda_beta_nll: 0.5
+  beta_nll: 0.5
+  conformal_alpha: 0.10

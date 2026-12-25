@@ -1,0 +1,15 @@
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+*.egg-info/
+.pytest_cache/
+.vercel/
+data_cache/
+checkpoints/
+outputs/
+*.nc
+*.zarr
+*.pt
+*.pth
+.env
