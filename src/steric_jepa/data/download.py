@@ -17,7 +17,7 @@ def download_cmems_products(
     end_date: str,
     domain: Optional[DomainConfig] = None,
 ) -> dict[str, Path]:
-    """Download OSTIA SST, MULTIOBS SSS, DUACS SSH, and GLORYS12V1 for NIO."""
+    """Download OSTIA SST, MULTIOBS SSS, DUACS SSH, and GLORYS12V1 (thetao/so/uo/vo) for NIO."""
     try:
         import copernicusmarine
     except ImportError as exc:
@@ -33,7 +33,7 @@ def download_cmems_products(
         "sst_ostia": ("METOFFICE-GLO-SST-L4-REP-OBS-SST", ["analysed_sst"]),
         "sss_multiobs": ("MULTIOBS_GLO_PHY_S_SURFACE_MYNRT_015_013", ["sos"]),
         "ssh_duacs": ("SEALEVEL_GLO_PHY_L4_MY_008_047", ["adt", "sla"]),
-        "glorys12_thetao": ("cmems_mod_glo_phy_my_0.083deg_P1D-m", ["thetao", "so"]),
+        "glorys12_thetao": ("cmems_mod_glo_phy_my_0.083deg_P1D-m", ["thetao", "so", "uo", "vo"]),
     }
 
     paths: dict[str, Path] = {}
@@ -58,6 +58,44 @@ def download_cmems_products(
         copernicusmarine.subset(**kwargs)
         paths[key] = target
     return paths
+
+
+def download_nasa_winds_currents(
+    out_dir: str | Path,
+    start_date: str,
+    end_date: str,
+    domain: Optional[DomainConfig] = None,
+) -> dict[str, list[Path]]:
+    """Download CCMP 10m winds and OSCAR surface currents from NASA Earthdata PO.DAAC."""
+    try:
+        import earthaccess
+    except ImportError as exc:
+        raise ImportError(
+            "Install optional download dependencies first: pip install -e '.[download]'"
+        ) from exc
+
+    dom = domain or DomainConfig()
+    out = Path(out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    earthaccess.login(strategy="environment")
+
+    bbox = (dom.lon_min, dom.lat_min, dom.lon_max, dom.lat_max)
+    collections = {
+        "ccmp_winds": "CCMP_WINDS_10M6HR_L4_V3.1",
+        "oscar_currents": "OSCAR_L4_OC_FINAL_V2.0",
+    }
+    downloaded: dict[str, list[Path]] = {}
+    for key, short_name in collections.items():
+        granules = earthaccess.search_data(
+            short_name=short_name,
+            bounding_box=bbox,
+            temporal=(start_date, end_date),
+        )
+        sub_dir = out / key
+        sub_dir.mkdir(parents=True, exist_ok=True)
+        files = earthaccess.download(granules, str(sub_dir)) if granules else []
+        downloaded[key] = [Path(f) for f in files]
+    return downloaded
 
 
 def download_argo_profiles_nio(

@@ -124,6 +124,36 @@ export default function DiagnosticsPanel({ profile, benchmarks }: DiagnosticsPan
             </span>
           </div>
 
+          {benchmarks.kaggle_t4_metrics && (
+            <div
+              style={{
+                marginBottom: 12,
+                padding: "8px 12px",
+                borderRadius: 8,
+                background: "rgba(56, 189, 248, 0.09)",
+                border: "1px solid rgba(56, 189, 248, 0.25)",
+                display: "flex",
+                justifyContent: "space-between",
+                flexWrap: "wrap",
+                gap: 8,
+                fontSize: 12,
+              }}
+            >
+              <span style={{ color: "#bae6fd", fontWeight: 600 }}>
+                Hugging Face GPU Checkpoint ({benchmarks.kaggle_t4_metrics.device?.toUpperCase() || "CUDA"})
+              </span>
+              <span className="mono" style={{ color: "#e0f2fe" }}>
+                RMSE {benchmarks.kaggle_t4_metrics.rmse.toFixed(3)}°C · r={benchmarks.kaggle_t4_metrics.r.toFixed(4)}
+                {benchmarks.kaggle_t4_metrics.picp_90 !== undefined
+                  ? ` · PICP90 ${(benchmarks.kaggle_t4_metrics.picp_90 * 100).toFixed(1)}%`
+                  : ""}
+                {benchmarks.kaggle_t4_metrics.crps !== undefined
+                  ? ` · CRPS ${benchmarks.kaggle_t4_metrics.crps.toFixed(3)}`
+                  : ""}
+              </span>
+            </div>
+          )}
+
           <div style={{ overflowX: "auto" }}>
             <table className="data-table">
               <thead>

@@ -1,11 +1,14 @@
-"""Kaggle CPU/GPU runner that syncs datasets and checkpoints with Hugging Face Hub.
+"""Kaggle CPU/GPU runner syncing real/synthetic datasets & GPU weights with Hugging Face Hub.
 
 Usage inside Kaggle Notebook:
-  # 1) CPU Data Preparation -> pushes dataset cache to muth45u/nio-steric-cache
-  python kaggle/kaggle_pipeline.py --stage prep-data --days 90
+  # 1a) CPU Real Satellite + Argo Prep -> pushes muth45u/nio-steric-cache
+  python kaggle/kaggle_pipeline.py --stage prep-data --source cmems --start-date 2023-01-01 --end-date 2023-03-31 --push-hf
 
-  # 2) T4 GPU Training -> trains STERIC-JEPA and pushes weights to muth45u/oceanembed-steric-jepa
-  python kaggle/kaggle_pipeline.py --stage train --days 90 --epochs-s1 20 --epochs-s2 12 --hidden-dim 64
+  # 1b) Or CPU Synthetic Prep -> pushes muth45u/nio-steric-cache
+  python kaggle/kaggle_pipeline.py --stage prep-data --source synthetic --days 90 --push-hf
+
+  # 2) T4 GPU Training (auto-loads cached NPZ from muth45u/nio-steric-cache) -> pushes muth45u/oceanembed-steric-jepa
+  python kaggle/kaggle_pipeline.py --stage train --data-source auto --epochs-s1 25 --epochs-s2 15 --hidden-dim 64 --basis-modes 12 --push-hf
 """
 
 from __future__ import annotations
@@ -14,25 +17,30 @@ import argparse
 import json
 import os
 from pathlib import Path
+from typing import Optional
 import numpy as np
 import torch
 
 from steric_jepa.config import ModelConfig, ProjectConfig, TrainingConfig
+from steric_jepa.data.real_nio import (
+    build_real_nio_splits,
+    load_prepared_splits_npz,
+    save_prepared_splits_npz,
+)
 from steric_jepa.physics.ocean_metrics import (
     compute_gaussian_crps,
     compute_picp,
     compute_point_metrics,
 )
 from steric_jepa.training.evaluate import prepare_chronological_splits
-from steric_jepa.training.train import predict_on_casts, save_checkpoint, train_steric_jepa
+from steric_jepa.training.train import PreparedSplits, predict_on_casts, save_checkpoint, train_steric_jepa
 
 
 DEFAULT_HF_DATASET_REPO = "muth45u/nio-steric-cache"
 DEFAULT_HF_MODEL_REPO = "muth45u/oceanembed-steric-jepa"
 
 
-def _get_hf_token() -> str | None:
-    """Resolve HF_TOKEN from environment or Kaggle UserSecretsClient."""
+def _get_hf_token() -> Optional[str]:
     tok = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
     if tok:
         return tok.strip()
@@ -42,6 +50,30 @@ def _get_hf_token() -> str | None:
         return UserSecretsClient().get_secret("HF_TOKEN").strip()
     except Exception:
         return None
+
+
+def _inject_kaggle_secrets_to_env() -> None:
+    """Load optional CMEMS & Earthdata credentials from Kaggle Secrets into os.environ."""
+    try:
+        from kaggle_secrets import UserSecretsClient  # type: ignore
+
+        client = UserSecretsClient()
+    except Exception:
+        return
+    for key in (
+        "COPERNICUSMARINE_SERVICE_USERNAME",
+        "COPERNICUSMARINE_SERVICE_PASSWORD",
+        "EARTHDATA_USERNAME",
+        "EARTHDATA_PASSWORD",
+        "HF_TOKEN",
+    ):
+        if key not in os.environ:
+            try:
+                val = client.get_secret(key)
+                if val:
+                    os.environ[key] = val.strip()
+            except Exception:
+                pass
 
 
 def _upload_file_to_hf(local_path: Path, repo_id: str, repo_type: str, path_in_repo: str) -> None:
@@ -60,74 +92,121 @@ def _upload_file_to_hf(local_path: Path, repo_id: str, repo_type: str, path_in_r
         repo_type=repo_type,
         commit_message=f"Update {path_in_repo} from Kaggle pipeline",
     )
-    print(f"Uploaded {local_path.name} -> https://huggingface.co/{'datasets/' if repo_type == 'dataset' else ''}{repo_id}")
+    prefix = "datasets/" if repo_type == "dataset" else ""
+    print(f"Uploaded {local_path.name} -> https://huggingface.co/{prefix}{repo_id}")
+
+
+def _download_hf_dataset_archive(dataset_repo: str, work_dir: Path) -> Optional[Path]:
+    try:
+        from huggingface_hub import hf_hub_download
+    except ImportError:
+        return None
+    token = _get_hf_token()
+    try:
+        manifest_file = hf_hub_download(
+            repo_id=dataset_repo,
+            filename="dataset_manifest.json",
+            repo_type="dataset",
+            local_dir=str(work_dir),
+            token=token,
+        )
+        manifest = json.loads(Path(manifest_file).read_text(encoding="utf-8"))
+        archive_name = manifest.get("archive")
+        if not archive_name:
+            return None
+        archive_file = hf_hub_download(
+            repo_id=dataset_repo,
+            filename=archive_name,
+            repo_type="dataset",
+            local_dir=str(work_dir),
+            token=token,
+        )
+        return Path(archive_file)
+    except Exception as exc:
+        print(f"Note: could not load HF dataset cache from {dataset_repo} ({exc})")
+        return None
 
 
 def run_prep_data(args: argparse.Namespace) -> None:
+    _inject_kaggle_secrets_to_env()
     out_dir = Path(args.work_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     cfg = ProjectConfig()
 
     if args.source == "cmems":
-        from steric_jepa.data.download import download_argo_profiles_nio, download_cmems_products
+        from steric_jepa.data.download import (
+            download_argo_profiles_nio,
+            download_cmems_products,
+            download_nasa_winds_currents,
+        )
 
         raw_dir = out_dir / "raw_nc"
-        cmems_paths = download_cmems_products(raw_dir, args.start_date, args.end_date, cfg.domain)
-        argo_path = download_argo_profiles_nio(raw_dir / "argo_nio.nc", args.start_date, args.end_date, cfg.domain)
+        download_cmems_products(raw_dir, args.start_date, args.end_date, cfg.domain)
+        download_argo_profiles_nio(raw_dir / "argo_nio.nc", args.start_date, args.end_date, cfg.domain)
+        if os.environ.get("EARTHDATA_USERNAME") and os.environ.get("EARTHDATA_PASSWORD"):
+            download_nasa_winds_currents(raw_dir, args.start_date, args.end_date, cfg.domain)
+        else:
+            print("Note: EARTHDATA_USERNAME/PASSWORD not set; skipping optional CCMP/OSCAR download.")
+
+        splits = build_real_nio_splits(raw_dir, cfg=cfg)
+        archive_name = f"nio_splits_cmems_{args.start_date}_{args.end_date}.npz"
+        cache_npz = out_dir / archive_name
+        save_prepared_splits_npz(splits, cache_npz)
         manifest = {
             "source": "cmems+argo",
             "start_date": args.start_date,
             "end_date": args.end_date,
-            "files": {k: str(v.name) for k, v in cmems_paths.items()},
-            "argo_file": argo_path.name,
+            "num_days": int(splits.x_norm.shape[0]),
+            "n_train_casts": len(splits.train_casts),
+            "n_val_casts": len(splits.val_casts),
+            "n_test_casts": len(splits.test_casts),
+            "archive": archive_name,
         }
-        manifest_path = out_dir / "dataset_manifest.json"
-        manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
-        if args.push_hf:
-            _upload_file_to_hf(manifest_path, args.dataset_repo, "dataset", "dataset_manifest.json")
-            for p in [*cmems_paths.values(), argo_path]:
-                _upload_file_to_hf(p, args.dataset_repo, "dataset", f"raw_nc/{p.name}")
-        return
+    else:
+        splits = prepare_chronological_splits(num_days=args.days, cfg=cfg)
+        archive_name = f"nio_splits_{args.days}d.npz"
+        cache_npz = out_dir / archive_name
+        save_prepared_splits_npz(splits, cache_npz)
+        manifest = {
+            "source": "synthetic_nio",
+            "num_days": args.days,
+            "n_train_casts": len(splits.train_casts),
+            "n_val_casts": len(splits.val_casts),
+            "n_test_casts": len(splits.test_casts),
+            "archive": archive_name,
+        }
 
-    splits = prepare_chronological_splits(num_days=args.days, cfg=cfg)
-    cache_npz = out_dir / f"nio_splits_{args.days}d.npz"
-    np.savez_compressed(
-        cache_npz,
-        x_norm=splits.x_norm,
-        sst_raw=splits.sst_raw,
-        glorys_temp=splits.glorys_temp,
-        clim_grid=splits.clim_grid,
-        ocean_mask=splits.ocean_mask,
-        subbasin_map=splits.subbasin_map,
-        thermosteric_eta=splits.thermosteric_eta,
-        halosteric_eta=splits.halosteric_eta,
-        mld_m=splits.mld_m,
-        barrier_flag=splits.barrier_flag,
-        train_days=splits.train_days,
-        val_days=splits.val_days,
-        test_days=splits.test_days,
-    )
     meta_path = out_dir / "dataset_manifest.json"
-    meta_path.write_text(
-        json.dumps(
-            {
-                "source": "synthetic_nio",
-                "num_days": args.days,
-                "grid_shape": list(cfg.domain.grid_shape),
-                "channels": int(splits.x_norm.shape[1]),
-                "archive": cache_npz.name,
-            },
-            indent=2,
-        ),
-        encoding="utf-8",
-    )
-    print(f"Prepared cached dataset archive at {cache_npz} ({cache_npz.stat().st_size / 1e6:.2f} MB)")
+    meta_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    print(f"Prepared complete PreparedSplits archive at {cache_npz} ({cache_npz.stat().st_size / 1e6:.2f} MB)")
     if args.push_hf:
         _upload_file_to_hf(cache_npz, args.dataset_repo, "dataset", cache_npz.name)
         _upload_file_to_hf(meta_path, args.dataset_repo, "dataset", "dataset_manifest.json")
 
 
+def _resolve_training_splits(args: argparse.Namespace, cfg: ProjectConfig, out_dir: Path) -> tuple[PreparedSplits, str]:
+    if args.data_source in ("hf-cache", "auto"):
+        archive_path = _download_hf_dataset_archive(args.dataset_repo, out_dir)
+        if archive_path and archive_path.exists():
+            splits = load_prepared_splits_npz(archive_path)
+            if len(splits.train_casts) > 0 or len(splits.test_casts) > 0:
+                print(f"Loaded cached splits from Hugging Face archive {archive_path.name} ({splits.x_norm.shape[0]} days)")
+                return splits, f"hf-cache:{archive_path.name}"
+            if args.data_source == "hf-cache":
+                return splits, f"hf-cache:{archive_path.name}"
+            print("Note: cached NPZ had no packed Argo casts; regenerating full splits locally.")
+
+    if args.data_source == "real":
+        raw_dir = Path(args.raw_dir)
+        splits = build_real_nio_splits(raw_dir, cfg=cfg)
+        return splits, f"real:{raw_dir.name}"
+
+    splits = prepare_chronological_splits(num_days=args.days, cfg=cfg)
+    return splits, f"synthetic:{args.days}d"
+
+
 def run_train(args: argparse.Namespace) -> None:
+    _inject_kaggle_secrets_to_env()
     out_dir = Path(args.work_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -144,8 +223,11 @@ def run_train(args: argparse.Namespace) -> None:
         ),
     )
 
-    splits = prepare_chronological_splits(num_days=args.days, cfg=cfg)
-    model, calibrator, history = train_steric_jepa(splits, cfg, device=device)
+    splits, data_tag = _resolve_training_splits(args, cfg, out_dir)
+    use_amp = (device.type == "cuda") and (not args.no_amp)
+    model, calibrator, history = train_steric_jepa(
+        splits, cfg, device=device, use_amp=use_amp, use_cosine_lr=True
+    )
 
     ckpt_path = out_dir / args.checkpoint_name
     save_checkpoint(ckpt_path, model, calibrator, cfg)
@@ -161,6 +243,10 @@ def run_train(args: argparse.Namespace) -> None:
     metrics["crps"] = compute_gaussian_crps(p_mean, eff_std, obs_t)
     metrics["picp_90"] = compute_picp(low, high, obs_t)
     metrics["device"] = str(device)
+    metrics["data_source"] = data_tag
+    metrics["hidden_dim"] = args.hidden_dim
+    metrics["basis_modes"] = args.basis_modes
+    metrics["n_test_casts"] = len(eval_casts)
     metrics["stage1_final_loss"] = float(history["stage1_loss"][-1]) if history["stage1_loss"] else None
     metrics["stage2_final_loss"] = float(history["stage2_loss"][-1]) if history["stage2_loss"] else None
 
@@ -177,14 +263,17 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Kaggle -> Hugging Face STERIC-JEPA pipeline")
     parser.add_argument("--stage", choices=["prep-data", "train"], required=True)
     parser.add_argument("--source", choices=["synthetic", "cmems"], default="synthetic")
+    parser.add_argument("--data-source", choices=["auto", "hf-cache", "real", "synthetic"], default="auto")
+    parser.add_argument("--raw-dir", default="checkpoints/raw_nc")
     parser.add_argument("--start-date", default="2023-01-01")
     parser.add_argument("--end-date", default="2023-03-31")
-    parser.add_argument("--days", type=int, default=60)
-    parser.add_argument("--epochs-s1", type=int, default=15)
-    parser.add_argument("--epochs-s2", type=int, default=10)
+    parser.add_argument("--days", type=int, default=90)
+    parser.add_argument("--epochs-s1", type=int, default=25)
+    parser.add_argument("--epochs-s2", type=int, default=15)
     parser.add_argument("--batch-size", type=int, default=4)
-    parser.add_argument("--hidden-dim", type=int, default=32)
-    parser.add_argument("--basis-modes", type=int, default=8)
+    parser.add_argument("--hidden-dim", type=int, default=64)
+    parser.add_argument("--basis-modes", type=int, default=12)
+    parser.add_argument("--no-amp", action="store_true")
     parser.add_argument("--work-dir", default="checkpoints")
     parser.add_argument("--checkpoint-name", default="demo_steric_jepa_v2.pt")
     parser.add_argument("--dataset-repo", default=DEFAULT_HF_DATASET_REPO)

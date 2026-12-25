@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from functools import lru_cache
 import gc
+import json
 import os
 from pathlib import Path
 import tempfile
@@ -62,12 +63,10 @@ def _clean_2d(grid: np.ndarray, decimals: int = 3) -> List[List[float | None]]:
     ]
 
 
-def _try_download_hf_checkpoint(target_path: Path) -> Optional[Path]:
-    """Fetch a public Hugging Face checkpoint when running outside pytest."""
+def _try_download_hf_file(repo_id: str, filename: str, target_path: Path) -> Optional[Path]:
+    """Fetch a public Hugging Face Hub file when running outside pytest."""
     if os.environ.get("PYTEST_CURRENT_TEST") or os.environ.get("STERIC_JEPA_NO_HF", "0") == "1":
         return None
-    repo_id = os.environ.get("STERIC_JEPA_HF_REPO", "muth45u/oceanembed-steric-jepa").strip()
-    filename = os.environ.get("STERIC_JEPA_HF_FILE", "demo_steric_jepa_v2.pt").strip()
     if not repo_id or not filename:
         return None
     url = f"https://huggingface.co/{repo_id}/resolve/main/{filename}"
@@ -80,6 +79,27 @@ def _try_download_hf_checkpoint(target_path: Path) -> Optional[Path]:
     except Exception:
         return None
     return None
+
+
+def _try_download_hf_checkpoint(target_path: Path) -> Optional[Path]:
+    """Fetch public Hugging Face checkpoint when running outside pytest."""
+    repo_id = os.environ.get("STERIC_JEPA_HF_REPO", "muth45u/oceanembed-steric-jepa").strip()
+    filename = os.environ.get("STERIC_JEPA_HF_FILE", "demo_steric_jepa_v2.pt").strip()
+    return _try_download_hf_file(repo_id, filename, target_path)
+
+
+def _try_load_hf_metrics() -> Optional[Dict[str, Any]]:
+    """Fetch benchmark_metrics.json published alongside the Hugging Face checkpoint."""
+    repo_id = os.environ.get("STERIC_JEPA_HF_REPO", "muth45u/oceanembed-steric-jepa").strip()
+    metrics_cache = Path(tempfile.gettempdir()) / "steric_jepa" / "benchmark_metrics.json"
+    if not metrics_cache.exists():
+        fetched = _try_download_hf_file(repo_id, "benchmark_metrics.json", metrics_cache)
+        if not fetched:
+            return None
+    try:
+        return json.loads(metrics_cache.read_text(encoding="utf-8"))
+    except Exception:
+        return None
 
 
 @lru_cache(maxsize=1)
@@ -149,6 +169,7 @@ def _get_runtime_state() -> Dict[str, Any]:
 
     gc.collect()
     model.eval()
+    kaggle_metrics = _try_load_hf_metrics() if not disable_cache else None
     return {
         "cfg": fast_cfg,
         "splits": splits,
@@ -156,6 +177,7 @@ def _get_runtime_state() -> Dict[str, Any]:
         "calibrator": calibrator,
         "device": device,
         "mode": mode,
+        "kaggle_metrics": kaggle_metrics,
     }
 
 
@@ -288,6 +310,7 @@ def _compute_benchmark_summary() -> Dict[str, Any]:
             "count": int(np.sum(sel)),
         })
 
+    state = _get_runtime_state()
     return {
         "n_test_casts": len(all_casts),
         "n_obs_points": int(len(obs_t)),
@@ -307,17 +330,19 @@ def _compute_benchmark_summary() -> Dict[str, Any]:
             },
         ],
         "depth_bands": depth_profile,
+        "kaggle_t4_metrics": state.get("kaggle_metrics"),
     }
 
 
 @app.get("/health")
-def health() -> Dict[str, str]:
+def health() -> Dict[str, Any]:
     state = _get_runtime_state()
     return {
         "status": "ok",
         "model": "STERIC-JEPA",
         "domain": "5N-30N, 45E-105E",
         "mode": state["mode"],
+        "kaggle_t4_metrics": state.get("kaggle_metrics"),
     }
 
 

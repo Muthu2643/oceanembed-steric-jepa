@@ -9,6 +9,7 @@ import VerticalProfileChart from "@/components/VerticalProfileChart";
 import {
   LAYER_CATALOG,
   type BenchmarkResponse,
+  type HealthResponse,
   type MapLayer,
   type MetaResponse,
   type ProfileResponse,
@@ -26,6 +27,7 @@ const PRESET_POINTS = [
 
 export default function OceanEmbedDashboard() {
   const [meta, setMeta] = useState<MetaResponse | null>(null);
+  const [health, setHealth] = useState<HealthResponse | null>(null);
   const [benchmarks, setBenchmarks] = useState<BenchmarkResponse | null>(null);
   const [dayIdx, setDayIdx] = useState<number>(27);
   const [depthIdx, setDepthIdx] = useState<number>(5); // 50 m default thermocline/barrier layer
@@ -45,7 +47,7 @@ export default function OceanEmbedDashboard() {
     [layer]
   );
 
-  // Initial metadata + held-out benchmark load
+  // Initial metadata + health + held-out benchmark load
   useEffect(() => {
     Promise.all([
       fetch("/api/meta").then((r) => {
@@ -53,11 +55,13 @@ export default function OceanEmbedDashboard() {
         return r.json();
       }),
       fetch("/api/benchmarks").then((r) => (r.ok ? r.json() : null)),
+      fetch("/api/health").then((r) => (r.ok ? r.json() : null)),
     ])
-      .then(([m, b]: [MetaResponse, BenchmarkResponse | null]) => {
+      .then(([m, b, h]: [MetaResponse, BenchmarkResponse | null, HealthResponse | null]) => {
         setMeta(m);
         if (m.test_days.length > 0) setDayIdx(m.test_days[m.test_days.length - 1]);
         if (b) setBenchmarks(b);
+        if (h) setHealth(h);
       })
       .catch((err) => setErrorMsg(`Backend connection pending: ${err.message}. Start uvicorn on port 8000.`));
   }, []);
@@ -138,7 +142,9 @@ export default function OceanEmbedDashboard() {
         <div style={{ display: "flex", alignItems: "center", gap: 12, fontSize: 12 }}>
           <span className="status-dot" />
           <span className="mono" style={{ color: "var(--text-secondary)" }}>
-            {meta ? `Grid 101×241 · 15 Depths (0–1000 m) · Day ${dayIdx}/${meta.num_days - 1}` : "Connecting API..."}
+            {meta
+              ? `${health ? `${health.mode} · ` : ""}Grid 101×241 · 15 Depths · Day ${dayIdx}/${meta.num_days - 1}`
+              : "Connecting API & loading checkpoint..."}
           </span>
         </div>
       </header>

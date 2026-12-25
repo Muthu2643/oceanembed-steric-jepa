@@ -66,6 +66,8 @@ def train_steric_jepa(
     use_jepa: bool = True,
     use_steric_orth: bool = True,
     use_stage2_argo: bool = True,
+    use_amp: bool = False,
+    use_cosine_lr: bool = True,
 ) -> Tuple[StericJEPA, StratifiedConformalCalibrator, Dict[str, List[float]]]:
     """Train Stage-1 STERIC-JEPA + Stage-2 Argo Residual + Stratified Conformal Calibrator."""
     dev = device or torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -91,6 +93,15 @@ def train_steric_jepa(
         lr=cfg.training.lr,
         weight_decay=1e-4,
     )
+    sched1 = (
+        torch.optim.lr_scheduler.CosineAnnealingLR(
+            opt1, T_max=max(1, cfg.training.epochs_stage1), eta_min=cfg.training.lr * 0.1
+        )
+        if use_cosine_lr and cfg.training.epochs_stage1 > 1
+        else None
+    )
+    amp_enabled = bool(use_amp and dev.type == "cuda")
+    scaler1 = torch.amp.GradScaler("cuda", enabled=amp_enabled) if amp_enabled else None
     history: Dict[str, List[float]] = {"stage1_loss": [], "stage2_loss": []}
     lam_jepa = cfg.training.lambda_jepa if use_jepa else 0.0
     lam_orth = cfg.training.lambda_orth if use_steric_orth else 0.0
@@ -118,24 +129,34 @@ def train_steric_jepa(
             }
 
             opt1.zero_grad(set_to_none=True)
-            out = model(
-                x_seq, topo_t, ocean_mask_t, sst_t, clim_b, depths_t,
-                glorys_3d=glorys_b, apply_stage2_argo=False,
-            )
-            loss, _ = compute_stage1_loss(
-                out,
-                glorys_b,
-                ocean_mask_t,
-                depths_t,
-                aux_t,
-                weights=(lam_jepa, lam_orth, cfg.training.lambda_aux_steric, cfg.training.lambda_beta_nll),
-            )
-            loss.backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
-            opt1.step()
+            with torch.amp.autocast("cuda", enabled=amp_enabled):
+                out = model(
+                    x_seq, topo_t, ocean_mask_t, sst_t, clim_b, depths_t,
+                    glorys_3d=glorys_b, apply_stage2_argo=False,
+                )
+                loss, _ = compute_stage1_loss(
+                    out,
+                    glorys_b,
+                    ocean_mask_t,
+                    depths_t,
+                    aux_t,
+                    weights=(lam_jepa, lam_orth, cfg.training.lambda_aux_steric, cfg.training.lambda_beta_nll),
+                )
+            if scaler1 is not None:
+                scaler1.scale(loss).backward()
+                scaler1.unscale_(opt1)
+                torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
+                scaler1.step(opt1)
+                scaler1.update()
+            else:
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
+                opt1.step()
             model.step_ema()
             epoch_losses.append(float(loss.detach()))
             del x_seq, topo_t, sst_t, clim_b, glorys_b, aux_t, out, loss
+        if sched1 is not None:
+            sched1.step()
         history["stage1_loss"].append(float(np.mean(epoch_losses)))
     gc.collect()
 

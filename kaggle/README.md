@@ -1,29 +1,36 @@
-# Kaggle GPU + Hugging Face Workflow (`oceanembed-steric-jepa`)
+# Kaggle CPU + T4 GPU + Hugging Face Workflow (`oceanembed-steric-jepa`)
 
 ## 1. Secrets to Set in Kaggle (`Add-ons -> Secrets`)
-- `HF_TOKEN`: Your Hugging Face **Write** token (required to push checkpoints/datasets).
-- Optional (for real satellite/reanalysis data `--source cmems`):
-  - `COPERNICUSMARINE_SERVICE_USERNAME` / `COPERNICUSMARINE_SERVICE_PASSWORD`
-  - `EARTHDATA_USERNAME` / `EARTHDATA_PASSWORD`
+- **Required for uploads:** `HF_TOKEN` (Hugging Face **Write** token)
+- **For real Copernicus + Argo data (`--source cmems`):**
+  - `COPERNICUSMARINE_SERVICE_USERNAME`
+  - `COPERNICUSMARINE_SERVICE_PASSWORD`
+- **Optional for NASA PO.DAAC CCMP Winds / OSCAR Currents:**
+  - `EARTHDATA_USERNAME`
+  - `EARTHDATA_PASSWORD`
 
-## 2. Cell 1 (Run in Kaggle Notebook)
+## 2. Setup Cell (Run in Kaggle Notebook)
 ```bash
 !git clone https://github.com/Muthu2643/oceanembed-steric-jepa.git
 %cd oceanembed-steric-jepa
 !pip install -q --no-deps -e .
-!pip install -q huggingface_hub xarray netCDF4 fastapi uvicorn pyyaml
+!pip install -q huggingface_hub xarray netCDF4 fastapi uvicorn pyyaml copernicusmarine argopy earthaccess
 ```
 
-## 3. CPU Data Prep -> `muth45u/nio-steric-cache`
-*(Run on CPU Accelerator to save GPU hours)*
+## 3. Data Prep -> `muth45u/nio-steric-cache`
+*(Run on Kaggle CPU Accelerator so you save GPU hours)*
 ```bash
-!python kaggle/kaggle_pipeline.py --stage prep-data --days 90 --push-hf
+# Real CMEMS + Argo NIO data:
+!python kaggle/kaggle_pipeline.py --stage prep-data --source cmems --start-date 2023-01-01 --end-date 2023-03-31 --push-hf
+
+# Or fast synthetic benchmark archive:
+!python kaggle/kaggle_pipeline.py --stage prep-data --source synthetic --days 90 --push-hf
 ```
 
 ## 4. T4 GPU Training -> `muth45u/oceanembed-steric-jepa`
-*(Switch Kaggle Accelerator to **GPU T4 x2**)*
+*(Switch Accelerator to **GPU T4 x2**)*
 ```bash
-!python kaggle/kaggle_pipeline.py --stage train --days 90 --epochs-s1 20 --epochs-s2 12 --hidden-dim 32 --basis-modes 8 --push-hf
+!python kaggle/kaggle_pipeline.py --stage train --data-source auto --epochs-s1 25 --epochs-s2 15 --hidden-dim 64 --basis-modes 12 --push-hf
 ```
 
-Once uploaded, your Vercel deployment automatically downloads `demo_steric_jepa_v2.pt` from `https://huggingface.co/muth45u/oceanembed-steric-jepa`.
+`demo_steric_jepa_v2.pt` and `benchmark_metrics.json` are uploaded automatically to Hugging Face and displayed live by your Vercel deployment (`https://oceanembed-steric-jepa.vercel.app/`).

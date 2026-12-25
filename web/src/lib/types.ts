@@ -216,6 +216,28 @@ export interface ProfileResponse {
   };
 }
 
+export interface HealthResponse {
+  status: string;
+  model: string;
+  domain: string;
+  mode: string;
+  kaggle_t4_metrics?: KaggleMetrics | null;
+}
+
+export interface KaggleMetrics {
+  rmse: number;
+  mae?: number;
+  bias?: number;
+  r: number;
+  n?: number;
+  bob_rmse?: number;
+  as_rmse?: number;
+  crps?: number;
+  picp_90?: number;
+  device?: string;
+  data_source?: string;
+}
+
 export interface BenchmarkResponse {
   n_test_casts: number;
   n_obs_points: number;
@@ -237,4 +259,5 @@ export interface BenchmarkResponse {
     steric_full_rmse: number;
     count: number;
   }[];
+  kaggle_t4_metrics?: KaggleMetrics | null;
 }
