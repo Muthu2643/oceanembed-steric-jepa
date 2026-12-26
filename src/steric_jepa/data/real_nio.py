@@ -415,7 +415,8 @@ def build_real_nio_splits(
     dom = conf.domain
     root = Path(raw_dir)
 
-    glorys_p = _find_matching_file(root, ["glorys12*.nc", "*glorys*.nc"])
+    glorys_p = _find_matching_file(root, ["glorys12_thetao*.nc", "glorys12*.nc", "*glorys*.nc"])
+    glorys_uv_p = _find_matching_file(root, ["glorys12_uv*.nc", "*_uv_*.nc"])
     sst_p = _find_matching_file(root, ["sst_ostia*.nc", "*sst*.nc"])
     sss_p = _find_matching_file(root, ["sss_multiobs*.nc", "*sss*.nc"])
     ssh_p = _find_matching_file(root, ["ssh_duacs*.nc", "*ssh*.nc"])
@@ -449,6 +450,20 @@ def build_real_nio_splits(
             v_curr = _regrid_daily_stack(
                 ds_g["vo"].isel({dep_g: 0}), lat_g, lon_g, t_g, dom.lats, dom.lons, dom.resolution_deg
             )
+        elif glorys_uv_p and glorys_uv_p.exists():
+            with xr.open_dataset(glorys_uv_p) as ds_uv:
+                t_u = _find_coord(ds_uv, ["time", "TIME"])
+                lat_u = _find_coord(ds_uv, ["latitude", "lat"])
+                lon_u = _find_coord(ds_uv, ["longitude", "lon"])
+                dep_u = _find_coord(ds_uv, ["depth", "lev", "z"]) if any(c in ds_uv.dims for c in ["depth", "lev", "z"]) else None
+                u_da = ds_uv["uo"].isel({dep_u: 0}) if dep_u else ds_uv["uo"]
+                v_da = ds_uv["vo"].isel({dep_u: 0}) if dep_u else ds_uv["vo"]
+                u_curr = _regrid_daily_stack(
+                    u_da, lat_u, lon_u, t_u, dom.lats, dom.lons, dom.resolution_deg, target_dates=dates
+                )
+                v_curr = _regrid_daily_stack(
+                    v_da, lat_u, lon_u, t_u, dom.lats, dom.lons, dom.resolution_deg, target_dates=dates
+                )
         else:
             u_curr = np.zeros((glorys_temp.shape[0], *dom.grid_shape), dtype=np.float32)
             v_curr = np.zeros_like(u_curr)

@@ -33,13 +33,15 @@ def download_cmems_products(
         "sst_ostia": ("METOFFICE-GLO-SST-L4-REP-OBS-SST", ["analysed_sst"]),
         "sss_multiobs": ("MULTIOBS_GLO_PHY_S_SURFACE_MYNRT_015_013", ["sos"]),
         "ssh_duacs": ("SEALEVEL_GLO_PHY_L4_MY_008_047", ["adt", "sla"]),
-        "glorys12_thetao": ("cmems_mod_glo_phy_my_0.083deg_P1D-m", ["thetao", "so", "uo", "vo"]),
+        "glorys12_thetao": ("cmems_mod_glo_phy_my_0.083deg_P1D-m", ["thetao", "so"]),
+        "glorys12_uv": ("cmems_mod_glo_phy_my_0.083deg_P1D-m", ["uo", "vo"]),
     }
 
     fallbacks = {
         "sst_ostia": ("METOFFICE-GLO-SST-L4-NRT-OBS-SST-V2", ["analysed_sst"]),
         "ssh_duacs": ("SEALEVEL_GLO_PHY_L4_NRT_008_046", ["adt", "sla"]),
-        "glorys12_thetao": ("cmems_mod_glo_phy_anfc_0.083deg_P1D-m", ["thetao", "so", "uo", "vo"]),
+        "glorys12_thetao": ("cmems_mod_glo_phy_anfc_0.083deg_P1D-m", ["thetao", "so"]),
+        "glorys12_uv": ("cmems_mod_glo_phy_anfc_0.083deg_P1D-m", ["uo", "vo"]),
     }
 
     paths: dict[str, Path] = {}
@@ -66,6 +68,9 @@ def download_cmems_products(
             if key == "glorys12_thetao":
                 kwargs["minimum_depth"] = 0.0
                 kwargs["maximum_depth"] = 1050.0
+            elif key == "glorys12_uv":
+                kwargs["minimum_depth"] = 0.0
+                kwargs["maximum_depth"] = 1.5
             try:
                 print(f"Downloading {key} from {ds_id} ({start_date}..{end_date})...")
                 copernicusmarine.subset(**kwargs)

@@ -20,8 +20,8 @@
 ## 3. Data Prep -> `muth45u/nio-steric-cache`
 *(Run on Kaggle CPU Accelerator so you save GPU hours)*
 ```bash
-# Real CMEMS + Argo NIO data:
-!python kaggle/kaggle_pipeline.py --stage prep-data --source cmems --start-date 2023-01-01 --end-date 2023-03-31 --push-hf
+# Real CMEMS + Argo NIO data (59-day window fits cleanly in Kaggle 20 GB disk):
+!python kaggle/kaggle_pipeline.py --stage prep-data --source cmems --start-date 2023-01-01 --end-date 2023-02-28 --push-hf
 
 # Or fast synthetic benchmark archive:
 !python kaggle/kaggle_pipeline.py --stage prep-data --source synthetic --days 90 --push-hf
