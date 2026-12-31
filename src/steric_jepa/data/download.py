@@ -164,25 +164,27 @@ def download_argo_profiles_nio(
         chunks.append((cur.isoformat(), nxt.isoformat()))
         cur = nxt + timedelta(days=1)
 
-    sources = ("gdac", "argovis", "erddap")
+    sources = (("gdac", {}), ("argovis", {"product": "argovis"}), ("erddap", {}))
     chunk_datasets = []
     last_err: Optional[Exception] = None
     for c_start, c_end in chunks:
         box = [dom.lon_min, dom.lon_max, dom.lat_min, dom.lat_max, 0.0, 1050.0, c_start, c_end]
         fetched = None
-        for src in sources:
+        for label, extra in sources:
             try:
-                print(f"Fetching Argo casts [{c_start}..{c_end}] via argopy src={src}...")
-                fetched = DataFetcher(src=src).region(box).to_xarray()
+                print(f"Fetching Argo casts [{c_start}..{c_end}] via argopy {label} (parallel=True)...")
+                fetcher_kwargs = {"parallel": True, **extra} if extra else {"src": label, "parallel": True}
+                fetched = DataFetcher(**fetcher_kwargs).region(box).to_xarray()
                 break
             except Exception as exc:
                 last_err = exc
-                print(f"Note: Argo src={src} failed for {c_start}..{c_end} ({exc}).")
+                print(f"Note: Argo {label} failed for {c_start}..{c_end} ({exc}).")
         if fetched is not None and sum(fetched.sizes.values()) > 0:
             chunk_datasets.append(fetched)
 
     if not chunk_datasets:
-        raise RuntimeError(f"All Argo sources ({sources}) failed for {start_date}..{end_date}: {last_err}")
+        tried = [s[0] for s in sources]
+        raise RuntimeError(f"All Argo sources ({tried}) failed for {start_date}..{end_date}: {last_err}")
 
     if len(chunk_datasets) == 1:
         ds = chunk_datasets[0]
